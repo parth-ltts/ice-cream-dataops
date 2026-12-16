@@ -1,0 +1,127 @@
+{
+  "run": {
+    "run_id": "20261216T130229Z_prod_vs_test_9e25e7",
+    "started_utc": "2026-12-16T13:02:29+00:00",
+    "user": "40907289",
+    "tool_version": "1.0.0",
+    "project": "ice-cream-dataops",
+    "source_type": "git",
+    "repo": "C:\\Users\\40907289\\OneDrive - LTTS\\V1\\ice-cream-dataops",
+    "source": "prod",
+    "target": "test"
+  },
+  "environments": {
+    "prod": {
+      "label": "main",
+      "sha": "367b69546e182fec17a1bb445eb5ea03a246287a",
+      "variable_names": [
+        "cdfProjectName",
+        "data_developer_source_id",
+        "data_pipeline_oee_client_id",
+        "data_pipeline_oee_client_secret",
+        "data_pipeline_oee_source_id",
+        "icapi_ds_external_id",
+        "icapi_extractors_client_id",
+        "icapi_extractors_client_secret",
+        "icapi_extractors_source_id",
+        "icapi_space_name",
+        "icapi_trigger_client_id",
+        "icapi_trigger_client_secret",
+        "oee_space_name",
+        "scopes",
+        "tokenUri",
+        "uc_oee_ds_external_id"
+      ],
+      "parse_problems": [
+        "skipped binary or large file: governance_reports/batch_20261216T121321Z/20261216T121321Z_prod_vs_test_d79aab/comparison.xlsx",
+        "skipped binary or large file: governance_reports/batch_20261216T121321Z/summary_all_pairs.xlsx"
+      ]
+    },
+    "test": {
+      "label": "main",
+      "sha": "367b69546e182fec17a1bb445eb5ea03a246287a",
+      "variable_names": [
+        "cdfProjectName",
+        "data_developer_source_id",
+        "data_pipeline_oee_client_id",
+        "data_pipeline_oee_client_secret",
+        "data_pipeline_oee_source_id",
+        "icapi_ds_external_id",
+        "icapi_extractors_client_id",
+        "icapi_extractors_client_secret",
+        "icapi_extractors_source_id",
+        "icapi_space_name",
+        "icapi_trigger_client_id",
+        "icapi_trigger_client_secret",
+        "oee_space_name",
+        "scopes",
+        "tokenUri",
+        "uc_oee_ds_external_id"
+      ],
+      "parse_problems": [
+        "skipped binary or large file: governance_reports/batch_20261216T121321Z/20261216T121321Z_prod_vs_test_d79aab/comparison.xlsx",
+        "skipped binary or large file: governance_reports/batch_20261216T121321Z/summary_all_pairs.xlsx"
+      ]
+    }
+  },
+  "notes": [],
+  "summary": {
+    "source": "prod",
+    "target": "test",
+    "resources_in_source": 27,
+    "resources_in_target": 27,
+    "differences_total": 0,
+    "by_classification": {
+      "expected": 0,
+      "unexpected": 0,
+      "unclassified": 0
+    },
+    "by_severity": {
+      "critical": 0,
+      "warning": 0,
+      "info": 0
+    },
+    "readiness_by_severity": {
+      "critical": 0,
+      "warning": 0,
+      "info": 3
+    }
+  },
+  "differences": [],
+  "readiness": [
+    {
+      "severity": "info",
+      "category": "environment-variables",
+      "environment": "test",
+      "resource_type": null,
+      "resource_id": null,
+      "message": "Deployment needs environment variables (names only, values not read): CDF_PROJECT, DATA_DEVELOPER_SOURCE_ID, DATA_PIPELINE_OEE_CLIENT_ID, DATA_PIPELINE_OEE_CLIENT_SECRET, DATA_PIPELINE_OEE_SOURCE_ID, ICAPI_EXTRACTORS_CLIENT_ID, ICAPI_EXTRACTORS_CLIENT_SECRET, ICAPI_EXTRACTORS_SOURCE_ID, IDP_SCOPES, IDP_TOKEN_URL"
+    },
+    {
+      "severity": "info",
+      "category": "unverified",
+      "environment": "test",
+      "resource_type": null,
+      "resource_id": null,
+      "message": "Required CDF permissions were not verified: this offline run does not call CDF"
+    },
+    {
+      "severity": "info",
+      "category": "unverified",
+      "environment": "test",
+      "resource_type": null,
+      "resource_id": null,
+      "message": "Live CDF resources were not read: only Toolkit files were compared"
+    }
+  ],
+  "sequence": [],
+  "native_validation": {
+    "status": "not_run",
+    "detail": "disabled in config",
+    "findings": []
+  },
+  "unverified": [
+    "Required CDF permissions were not verified: this offline run does not call CDF",
+    "Live CDF resources were not read: only Toolkit files were compared"
+  ]
+}

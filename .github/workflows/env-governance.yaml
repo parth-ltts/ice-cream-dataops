@@ -1,0 +1,82 @@
+name: Environment governance report
+
+# Report only. This workflow compares the environments and runs the Toolkit's dry run.
+# It never deploys, never writes to CDF or Git, and never fails because of a finding.
+# It fails only if the report tool itself cannot run.
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ice-cream-dataops/**
+      - .github/workflows/env-governance.yaml
+  push:
+    branches:
+      - main
+    paths:
+      - ice-cream-dataops/**
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to report on (empty = the selected branch)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: env-governance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  governance-report:
+    name: Compare environments and report
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PROJECT_DIR: ice-cream-dataops        # folder holding run_env_governance.py and config.<env>.yaml
+      TOOLKIT_VERSION: 0.6.53               # keep in step with cdf.toml, pyproject.toml and deploy.yaml
+      # The Toolkit dry run only needs these names to be set; no secret values are used here.
+      # Real values stay in the deploy workflow. Repository variables override the placeholders.
+      IDP_TOKEN_URL: https://login.microsoftonline.com/16e3985b-ebe8-4e24-9da4-933e21a9fc81/oauth2/v2.0/token
+      IDP_SCOPES: ${{ vars.IDP_SCOPES || 'report-only' }}
+      IDP_CLIENT_ID: ${{ vars.IDP_CLIENT_ID || 'report-only' }}
+      IDP_CLIENT_SECRET: report-only
+      DATA_DEVELOPER_SOURCE_ID: ${{ vars.DATA_DEVELOPER_SOURCE_ID || 'report-only' }}
+      DATA_PIPELINE_OEE_CLIENT_ID: ${{ vars.DATA_PIPELINE_OEE_CLIENT_ID || 'report-only' }}
+      DATA_PIPELINE_OEE_CLIENT_SECRET: report-only
+      DATA_PIPELINE_OEE_SOURCE_ID: ${{ vars.DATA_PIPELINE_OEE_SOURCE_ID || 'report-only' }}
+      ICAPI_EXTRACTORS_CLIENT_ID: ${{ vars.ICAPI_EXTRACTORS_CLIENT_ID || 'report-only' }}
+      ICAPI_EXTRACTORS_CLIENT_SECRET: report-only
+      ICAPI_EXTRACTORS_SOURCE_ID: ${{ vars.ICAPI_EXTRACTORS_SOURCE_ID || 'report-only' }}
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install the report tool and the Cognite Toolkit
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "cognite-toolkit==${TOOLKIT_VERSION}" openpyxl pyyaml
+
+      - name: Compare environments and run the Toolkit dry run
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python run_env_governance.py
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: environment-governance-report
+          path: ${{ env.PROJECT_DIR }}/governance_reports/
+          retention-days: 30
+          if-no-files-found: warn

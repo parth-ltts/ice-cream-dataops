@@ -1,0 +1,14 @@
+{
+  "discovery": "automatic (Cognite Toolkit layout)",
+  "toolkit_folder": "C:\\Users\\40907289\\OneDrive - LTTS\\V1\\ice-cream-dataops\\ice-cream-dataops",
+  "environments": [
+    "prod",
+    "test"
+  ],
+  "source": "git: C:\\Users\\40907289\\OneDrive - LTTS\\V1\\ice-cream-dataops @ main",
+  "notes": [
+    "uncommitted changes exist; they are NOT part of this report (only commits are read)"
+  ],
+  "started_utc": "2026-12-16T13:02:29+00:00",
+  "finished_utc": "2026-12-16T13:02:33+00:00"
+}

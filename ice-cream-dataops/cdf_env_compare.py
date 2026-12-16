@@ -112,6 +112,7 @@ class ProjectConfig:
     native_enabled: bool
     native_command: list[str]
     layout: str = "folders"          # "folders": <env>/<type>.yaml; "toolkit": Cognite Toolkit modules
+    native_root: str = ""            # folder (relative to the repo/root) holding cdf.toml, where the Toolkit runs
 
     def env(self, key: str) -> EnvConfig:
         for e in self.environments:
@@ -251,6 +252,7 @@ def config_from_mapping(raw: dict, base: Path) -> ProjectConfig:
         native_enabled=bool(validation.get("enabled", False)),
         native_command=cmd,
         layout=layout,
+        native_root=safe_relpath(_opt_str(validation.get("root")) or "", "native_validation.root"),
     )
 
 
@@ -356,11 +358,22 @@ class GitReader:
                 tar.extractall(dest)
 
 
+LOCAL_EXCLUDED_DIRS = {".git", ".cache", "__pycache__", "build", "governance_reports", "reports",
+                       "logs", "node_modules", ".venv", "venv"}
+
+
+def _excluded_local(parts: tuple[str, ...]) -> bool:
+    """Generated output, caches and virtualenvs are not project configuration."""
+    return any(p in LOCAL_EXCLUDED_DIRS or "venv" in p.lower() for p in parts[:-1])
+
+
 def read_tree_from_disk(root: Path) -> tuple[dict[str, str], list[str]]:
     files: dict[str, str] = {}
     problems: list[str] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
+            continue
+        if _excluded_local(path.relative_to(root).parts):
             continue
         rel = path.relative_to(root).as_posix()
         data = path.read_bytes()
@@ -389,6 +402,7 @@ class EnvModel:
     selected: set[str] | None = None                                   # modules selected in config.<env>.yaml
     item_module: dict[tuple[str, str], str] = field(default_factory=dict)  # resource -> module root
     env_refs: set[str] = field(default_factory=set)                    # environment variables the config needs
+    project: str | None = None                                         # environment.project from config.<env>.yaml
 
 
 def flatten(node: Any, prefix: str = "") -> dict[str, Any]:
@@ -564,6 +578,19 @@ def _module_of(rel: str, modules: list[str]) -> str | None:
     return best
 
 
+_STANDALONE_TEMPLATE_RE = re.compile(
+    r"(^|[:\-\[,]\s*)\{\{\s*([A-Za-z_]\w*)\s*\}\}(?=\s*($|[\],]))", re.M)
+
+
+def _template_to_env(text: str) -> str:
+    """Turn Toolkit {{ var }} placeholders into quoted ${var} so YAML can parse them.
+
+    A bare ${var} inside a flow list ([...]) is not valid YAML; quoting it fixes that.
+    """
+    text = _STANDALONE_TEMPLATE_RE.sub(lambda m: f'{m.group(1)}"${{{m.group(2)}}}"', text)
+    return TOOLKIT_TEMPLATE_RE.sub(lambda mm: "${" + mm.group(1) + "}", text)
+
+
 def build_toolkit_model(key: str, files: dict[str, str], cfg: ProjectConfig, label: str,
                         sha: str | None, problems: list[str] | None = None) -> EnvModel:
     """Cognite Toolkit layout: config.<env>.yaml selects modules; resources live in modules/**."""
@@ -571,11 +598,13 @@ def build_toolkit_model(key: str, files: dict[str, str], cfg: ProjectConfig, lab
     cfg_name = f"config.{key}.yaml"
     if cfg_name not in files:
         raise ToolError(f"{cfg_name} not found at {label}", 2)
+    file_of: dict[tuple[str, str], str] = {}  # resource -> file it was defined in
     data = _load_yaml_text(files[cfg_name], cfg_name, m.problems)
     if not isinstance(data, dict):
         m.problems.append(f"{cfg_name}: not a mapping")
         return m
     env_block = data.get("environment") if isinstance(data.get("environment"), dict) else {}
+    m.project = _opt_str(env_block.get("project"))
     selected = env_block.get("selected") or []
     if not isinstance(selected, list):
         m.problems.append(f"{cfg_name}: environment.selected must be a list")
@@ -599,7 +628,7 @@ def build_toolkit_model(key: str, files: dict[str, str], cfg: ProjectConfig, lab
         if len(inner) < 2 or name in TOOLKIT_IGNORED_FILES or not name.endswith((".yaml", ".yml")):
             continue
         rtype = inner[0]
-        text = TOOLKIT_TEMPLATE_RE.sub(lambda mm: "${" + mm.group(1) + "}", files[rel])
+        text = _template_to_env(files[rel])
         doc = _load_yaml_text(text, rel, m.problems)
         if isinstance(doc, dict) and isinstance(doc.get("items"), list):
             docs = doc["items"]
@@ -611,6 +640,13 @@ def build_toolkit_model(key: str, files: dict[str, str], cfg: ProjectConfig, lab
             m.problems.append(f"{rel}: unexpected content (skipped)")
             continue
         stem = name.split(".")[0]
+        # Source files next to the resource file (e.g. transformation .sql, function code) are
+        # compared as code, so SQL and similar files get side-by-side differences too.
+        sib_dir = rel[: -len(name)]
+        base = re.sub(r"\.ya?ml$", "", name)  # e.g. "x.Transformation" for x.Transformation.yaml
+        siblings = [p for p in files if p.startswith(sib_dir) and "/" not in p[len(sib_dir):]
+                    and p[len(sib_dir):].startswith(base + ".")
+                    and not p.endswith((".yaml", ".yml"))]
         for raw_item in docs:
             if not isinstance(raw_item, dict):
                 m.problems.append(f"{rel}: item is not a mapping (skipped)")
@@ -619,8 +655,15 @@ def build_toolkit_model(key: str, files: dict[str, str], cfg: ProjectConfig, lab
             resolved = resolve_placeholders(raw_item, variables, missing)
             ident = identity_of(rtype, resolved) or str(resolved.get("name") or stem)
             if ident in m.identities.get(rtype, set()):
-                m.problems.append(f"{rel}: duplicate resource '{ident}' (second copy skipped)")
-                continue
+                if file_of.get((rtype, ident)) == rel:
+                    m.problems.append(f"{rel}: duplicate resource '{ident}' (second copy skipped)")
+                    continue
+                # Same name in another file (e.g. a Job and a Mapping): keep both, qualified by file.
+                ident = f"{ident} ({rel})"
+                if ident in m.identities.get(rtype, set()):
+                    m.problems.append(f"{rel}: duplicate resource '{ident}' (second copy skipped)")
+                    continue
+            file_of[(rtype, ident)] = rel
             k = (rtype, ident)
             m.identities.setdefault(rtype, set()).add(ident)
             m.items[k] = resolved
@@ -636,6 +679,8 @@ def build_toolkit_model(key: str, files: dict[str, str], cfg: ProjectConfig, lab
                     for path, text_code in files.items():
                         if path.startswith(code_dir):
                             leaves["code:" + path] = normalise_leaf("code:" + path, text_code)
+            for sib in siblings:
+                leaves["code:" + sib] = normalise_leaf("code:" + sib, files[sib])
             m.flat[k] = leaves
             m.unresolved[k] = missing
             m.item_module[k] = module
@@ -871,7 +916,7 @@ def _exists(model: EnvModel, rtype: str, space: str, ext: str, version: Any) -> 
 
 
 def readiness(models: dict[str, EnvModel], src_key: str, tgt_key: str, diffs: list[dict],
-              cfg: ProjectConfig, validation: dict) -> dict:
+              cfg: ProjectConfig, validation: dict, src_validation: dict | None = None) -> dict:
     src, tgt = models[src_key], models[tgt_key]
     findings: list[dict] = []
 
@@ -918,9 +963,19 @@ def readiness(models: dict[str, EnvModel], src_key: str, tgt_key: str, diffs: li
         "Required CDF permissions were not verified: this offline run does not call CDF")
     add("info", "unverified", tgt_key, None, None,
         "Live CDF resources were not read: only Toolkit files were compared")
-    if validation.get("status") != "passed":
-        add("info", "native-validation", tgt_key, None, None,
-            f"Native Toolkit validation {validation.get('status')}: {validation.get('detail', '')}")
+    for env_key, result in ((tgt_key, validation), (src_key, src_validation or {})):
+        if not result:
+            continue
+        if result.get("status") == "not_run":
+            # Say so in the report: a skipped dry run must never look like a passed one.
+            add("info", "native-validation", env_key, None, None,
+                f"Native Toolkit dry run not run: {result.get('detail', 'disabled')}")
+            continue
+        for f in result.get("findings", []):
+            add(f["severity"], f["category"], env_key, None, None, f"Toolkit: {f['message']}")
+        if result.get("status") not in ("passed",) and not result.get("findings"):
+            add("info", "native-validation", env_key, None, None,
+                f"Native Toolkit validation {result.get('status')}: {result.get('detail', '')}")
 
     return {"findings": findings, "sequence": deployment_sequence(src, tgt, diffs, cfg)}
 
@@ -1009,31 +1064,102 @@ def acquire_toolkit_tree(cfg: ProjectConfig, env: EnvConfig, reader: GitReader |
 
 # --------------------------------------------------------------------------- native validation
 
+NATIVE_NOISE_RE = re.compile(
+    r"No \.env file|Overriding environment variables|usage information|acknowledge and agree|"
+    r"collect opt-|crash reports|functions that are relevant|information run",
+    re.I)
+NATIVE_HEADER_RE = re.compile(r"^(ERROR|WARNING)\b\s*(\[[A-Z]+\])?\s*(\([A-Za-z]+\))?:?\s*(.*)$")
+NATIVE_ENV_MISSING_RE = re.compile(r"environment variable.*(not set|not found|missing)|No '[^']*' environment variable", re.I)
+NATIVE_ENV_MISMATCH_RE = re.compile(r"mismatch", re.I)
+
+
+def parse_native_output(text: str) -> list[dict]:
+    """Turn Cognite Toolkit CLI output into findings.
+
+    ERROR lines become critical findings, WARNING lines warnings. Missing environment
+    variables on the machine that runs the check are reported as info (they are a
+    setup gap, not a project defect). Continuation lines are attached to their header.
+    """
+    findings: list[dict] = []
+    current: dict | None = None
+    for raw in text.splitlines():
+        line = raw.strip().strip("│┃┌┐└┘─━").strip()
+        if not line or NATIVE_NOISE_RE.search(line):
+            current = None if not line else current
+            continue
+        m = NATIVE_HEADER_RE.match(line)
+        if m:
+            level, message = m.group(1), m.group(4).strip()
+            current = {"level": level, "header": message, "message": message}
+            findings.append(current)
+        elif current is not None and not line.startswith(("INFO", "Traceback")):
+            current["message"] = (current["message"] + " " + line).strip()
+    out: list[dict] = []
+    seen: set[str] = set()
+    for f in findings:
+        msg = redact(f["message"])[:500]
+        if not msg or msg in seen:
+            continue
+        seen.add(msg)
+        # Classify from the header line only: continuation text can mention other things.
+        if NATIVE_ENV_MISSING_RE.search(f["header"]):
+            sev, cat = "info", "environment-variables"  # setup gap on this machine, not a project defect
+        elif NATIVE_ENV_MISMATCH_RE.search(f["header"]) and "CDF_PROJECT" in msg:
+            sev, cat = "warning", "environment-variables"
+        elif f["level"] == "ERROR":
+            sev, cat = "critical", "native-validation"
+        else:
+            sev, cat = "warning", "native-validation"
+        out.append({"severity": sev, "category": cat, "message": msg})
+    return out
+
+
 def run_native_validation(cfg: ProjectConfig, env_key: str, reader: GitReader | None, sha: str | None,
-                          runner: Callable[..., subprocess.CompletedProcess] | None = None) -> dict:
+                          runner: Callable[..., subprocess.CompletedProcess] | None = None,
+                          project: str | None = None) -> dict:
+    """Run the Toolkit's own build for one environment on a temporary copy (read-only)."""
     if not cfg.native_enabled:
-        return {"status": "not_run", "detail": "disabled in config"}
+        return {"status": "not_run", "detail": "disabled in config", "findings": []}
     exe = shutil.which(cfg.native_command[0])
     if not exe:
-        return {"status": "not_verified", "detail": f"'{cfg.native_command[0]}' not found on PATH"}
+        return {"status": "not_verified", "detail": f"'{cfg.native_command[0]}' not found on PATH",
+                "findings": []}
     argv = [exe] + [a.replace("{env}", env_key) for a in cfg.native_command[1:]]
-    runner = runner or (lambda a, cwd: subprocess.run(a, cwd=cwd, capture_output=True, text=True, timeout=900))
-    tmp = None
+    # The Toolkit prints Unicode (box drawing); decode as UTF-8 so Windows code pages cannot crash the run.
+    # The Toolkit checks CDF_PROJECT against this environment's config, so set it per environment.
+    env = dict(os.environ)
+    if project:
+        env["CDF_PROJECT"] = project
+    runner = runner or (lambda a, cwd, env: subprocess.run(
+        a, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=900, stdin=subprocess.DEVNULL))
+    tmp = Path(tempfile.mkdtemp(prefix="cdf_validate_"))
     try:
+        # The Toolkit must run in the folder that holds cdf.toml (native_root); that folder is
+        # exported (git) or copied (local) to the temp area, so the project is never built in place.
         if cfg.source_type == "git":
-            assert reader is not None and sha is not None
-            tmp = Path(tempfile.mkdtemp(prefix="cdf_validate_"))
-            reader.export_tree(sha, cfg.config_root, tmp)
-            root = tmp / cfg.config_root if cfg.config_root else tmp
+            if reader is None or sha is None:
+                return {"status": "not_verified", "detail": "no git revision to validate", "findings": []}
+            reader.export_tree(sha, cfg.native_root, tmp)
+            tmp_root = tmp / cfg.native_root if cfg.native_root else tmp
         else:
-            root = cfg.source_path / cfg.config_root if cfg.config_root else cfg.source_path
-        proc = runner(argv, cwd=root)
-        text = redact((proc.stdout or "") + (proc.stderr or ""))
+            src = cfg.source_path / cfg.native_root if cfg.native_root else cfg.source_path
+            shutil.copytree(src, tmp / "project", dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".git", ".cache", "build", "governance_reports",
+                                                          "logs", "__pycache__", ".venv", "venv"))
+            tmp_root = tmp / "project"
+        proc = runner(argv, cwd=tmp_root, env=env)
+        text = redact((proc.stdout or "") + "\n" + (proc.stderr or ""))
+        findings = parse_native_output(text)
         status = "passed" if proc.returncode == 0 else "failed"
-        return {"status": status, "detail": text.strip()[-500:]}
+        if status == "failed" and not findings:
+            tail = next((ln.strip() for ln in reversed(text.splitlines())
+                         if ln.strip() and not NATIVE_NOISE_RE.search(ln)), "")
+            findings.append({"severity": "critical", "category": "native-validation",
+                             "message": f"Toolkit build failed without a parsed message: {tail[:300]}"})
+        return {"status": status, "detail": text.strip()[-500:], "findings": findings}
     finally:
-        if tmp is not None:
-            shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- orchestration
@@ -1066,7 +1192,7 @@ def _summary(models: dict, src_key: str, tgt_key: str, diffs: list[dict], ready:
 def run_comparison(cfg: ProjectConfig, src_key: str, tgt_key: str, *, ref: str | None = None,
                    offline: bool = False, native: bool = True,
                    runner: Callable | None = None, user: str | None = None,
-                   command: str = "run") -> dict:
+                   command: str = "run", native_cache: dict | None = None) -> dict:
     if src_key == tgt_key:
         raise ToolError("Source and target environments must differ", 1)
     cfg.env(src_key)
@@ -1089,8 +1215,19 @@ def run_comparison(cfg: ProjectConfig, src_key: str, tgt_key: str, *, ref: str |
         models, notes, reader = load_models(cfg, [src_key, tgt_key], ref, offline)
         event["refs"] = {k: {"label": m.label, "sha": m.sha} for k, m in models.items()}
         diffs = compare_pair(models, src_key, tgt_key, cfg)
-        validation = run_native_validation(cfg, tgt_key, reader, models[tgt_key].sha, runner)
-        ready = readiness(models, src_key, tgt_key, diffs, cfg, validation)
+        def _validate(env_key: str) -> dict:
+            # Each environment is built once per run; pairs reuse the cached result.
+            if native_cache is not None and env_key in native_cache:
+                return native_cache[env_key]
+            result = run_native_validation(cfg, env_key, reader, models[env_key].sha, runner,
+                                           project=models[env_key].project)
+            if native_cache is not None:
+                native_cache[env_key] = result
+            return result
+
+        validation = _validate(tgt_key)
+        src_validation = _validate(src_key)
+        ready = readiness(models, src_key, tgt_key, diffs, cfg, validation, src_validation)
         summary = _summary(models, src_key, tgt_key, diffs, ready)
         report = {
             "run": {"run_id": run_id, "started_utc": started_at, "user": event["user"],

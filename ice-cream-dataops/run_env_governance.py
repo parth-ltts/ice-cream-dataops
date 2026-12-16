@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -117,16 +118,35 @@ def discover_toolkit(root: Path) -> tuple[Path, list[str]] | None:
     return best
 
 
+def find_cdf_toml_dir(folder: Path, source: dict) -> Path | None:
+    """The folder holding cdf.toml: the project folder, or an ancestor up to the Git root."""
+    top = Path(source["repo"]) if source.get("type") == "git" else folder
+    cur, top = folder.resolve(), top.resolve()
+    while True:
+        if (cur / "cdf.toml").exists():
+            return cur
+        if cur == top or cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
 def build_toolkit_mapping(folder: Path, keys: list[str]) -> tuple[dict, dict]:
     notes: list[str] = []
     source, label = detect_source(folder, notes)
+    cdf_dir = find_cdf_toml_dir(folder, source)
+    top = Path(source["repo"]).resolve() if source.get("type") == "git" else folder.resolve()
+    native_root = cdf_dir.relative_to(top).as_posix() if cdf_dir and cdf_dir != top else ""
+    if cdf_dir is None:
+        notes.append("no cdf.toml found: the Toolkit dry run is disabled")
+    elif not shutil.which("cdf"):
+        notes.append("Toolkit CLI 'cdf' not on PATH: the dry run is disabled (pip install cognite-toolkit==<version>)")
     mapping = {
         "project": {"name": folder.name},
         "layout": "toolkit",
         "source": source,
         "environments": [{"key": k, "folder": k} for k in keys],
         "output": default_output(folder),
-        "native_validation": {"enabled": bool(shutil.which("cdf") and (folder / "cdf.toml").exists())},
+        "native_validation": {"enabled": bool(shutil.which("cdf") and cdf_dir), "root": native_root},
     }
     info = {"discovery": "automatic (Cognite Toolkit layout)", "toolkit_folder": str(folder),
             "environments": keys, "source": label, "notes": notes}
@@ -235,6 +255,190 @@ def write_summaries(batch: Path, rows: list[dict], info: dict) -> list[Path]:
     return written
 
 
+SEVERITY_RANK = {"critical": 0, "warning": 1, "info": 2}
+
+
+def _is_issue(item: dict) -> bool:
+    """Anything that needs a look: critical/warning, or a difference nobody can explain."""
+    if item.get("severity") in ("critical", "warning"):
+        return True
+    return item.get("classification") in ("unexpected", "unclassified")
+
+
+def collect_issues(diffs: list[dict], ready: list[dict]) -> list[dict]:
+    """Everything needing a look, most severe first."""
+    issues = []
+    for d in diffs:
+        if _is_issue(d):
+            issues.append({"pair": d["pair"], "kind": "Difference", "severity": d.get("severity"),
+                           "category": d.get("category"), "classification": d.get("classification"),
+                           "environment": f"{d.get('source_env')} / {d.get('target_env')}",
+                           "resource_type": d.get("resource_type"), "resource_id": d.get("resource_id"),
+                           "path": d.get("path"), "source_value": d.get("source_value"),
+                           "target_value": d.get("target_value"), "message": d.get("basis")})
+    for r in ready:
+        if r.get("severity") in ("critical", "warning"):
+            issues.append({"pair": r["pair"], "kind": "Readiness", "severity": r.get("severity"),
+                           "category": r.get("category"), "classification": "",
+                           "environment": r.get("environment"), "resource_type": r.get("resource_type"),
+                           "resource_id": r.get("resource_id"), "path": "", "source_value": "",
+                           "target_value": "", "message": r.get("message")})
+    issues.sort(key=lambda i: (SEVERITY_RANK.get(i["severity"], 9), i["pair"], i["category"] or ""))
+    return issues
+
+
+def write_step_summary(path: str, batch: Path, rows: list[dict], diffs: list[dict], ready: list[dict],
+                       native: dict, info: dict) -> None:
+    """Markdown for the CI run page (GITHUB_STEP_SUMMARY). Report only: never changes the result."""
+    def cell(text) -> str:
+        return str(text if text is not None else "").replace("|", "\\|").replace("\n", " ")[:300]
+
+    lines = ["## Environment governance report", "",
+             f"Batch: `{batch.name}`. Findings are for review; this job does not block anything.", "",
+             "### Toolkit dry run per environment", "",
+             "| Environment | Native build | Critical | Warning |", "|---|---|---|---|"]
+    for key in info.get("environments", []):
+        env_ready = [r for r in ready if r.get("environment") == key]
+        lines.append(f"| {cell(key)} | {cell(native.get(key, {}).get('status', 'not_run'))} | "
+                     f"{sum(1 for r in env_ready if r.get('severity') == 'critical')} | "
+                     f"{sum(1 for r in env_ready if r.get('severity') == 'warning')} |")
+    lines += ["", "### Environment pairs", "",
+              "| Pair | Differences | Expected | Unexpected | Unclassified | Critical | Warning |",
+              "|---|---|---|---|---|---|---|"]
+    for r in rows:
+        lines.append(f"| {cell(r.get('source'))} → {cell(r.get('target'))} | {cell(r.get('differences'))} | "
+                     f"{cell(r.get('expected'))} | {cell(r.get('unexpected'))} | {cell(r.get('unclassified'))} | "
+                     f"{cell(r.get('critical_differences'))} | {cell(r.get('warning_differences'))} |")
+    issues = collect_issues(diffs, ready)
+    lines += ["", f"### Issues to review ({len(issues)} total, top 25 shown)", ""]
+    if issues:
+        lines += ["| Severity | Pair | Category | Detail |", "|---|---|---|---|"]
+        for i in issues[:25]:
+            lines.append(f"| {cell(i['severity'])} | {cell(i['pair'])} | {cell(i['category'])} | "
+                         f"{cell(i['message'] or i['resource_id'])} |")
+    else:
+        lines.append("No issues found.")
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def write_consolidated(batch: Path, rows: list[dict], diffs: list[dict], ready: list[dict],
+                       native: dict, env_meta: dict, info: dict) -> Path:
+    """One Excel workbook for the whole run: every environment pair, every issue, in one place."""
+    try:
+        import openpyxl
+        from openpyxl.styles import Alignment, Font, PatternFill
+    except ImportError:
+        print("openpyxl not installed: skipping governance_report.xlsx (pip install openpyxl)")
+        return None
+
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    header_font = Font(bold=True, color="FFFFFF")
+    sev_fill = {"critical": PatternFill("solid", fgColor="F8CBAD"),
+                "warning": PatternFill("solid", fgColor="FFE699"),
+                "info": PatternFill("solid", fgColor="EDEDED")}
+
+    def sheet(wb, title, columns, data, sev_col=None):
+        ws = wb.create_sheet(title)
+        ws.append(columns)
+        for c in ws[1]:
+            c.fill, c.font = header_fill, header_font
+        for item in data:
+            ws.append([tool._cell(item.get(c)) if isinstance(item, dict) else item[i]
+                       for i, c in enumerate(columns)])
+        for row in ws.iter_rows(min_row=2):
+            for c in row:
+                c.alignment = Alignment(wrap_text=True, vertical="top")
+            if sev_col is not None and row[sev_col].value in sev_fill:
+                row[sev_col].fill = sev_fill[row[sev_col].value]
+        ws.freeze_panes = "A2"
+        if data:
+            ws.auto_filter.ref = ws.dimensions
+        for i, c in enumerate(columns, start=1):
+            ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = min(
+                60, max(14, len(c) + 4))
+        return ws
+
+    wb = openpyxl.Workbook()
+    ov = wb.active
+    ov.title = "Overview"
+    ov.append(["Environment governance report"])
+    ov["A1"].font = Font(bold=True, size=14)
+    ov.append(["Source", info.get("source", "")])
+    ov.append(["Environments", ", ".join(info.get("environments", []))])
+    ov.append(["Pairs compared", len(rows)])
+    ov.append(["Batch folder", str(batch)])
+    ov.append(["Started (UTC)", info.get("started_utc", "")])
+    ov.append(["Finished (UTC)", info.get("finished_utc", "")])
+    ov.append([])
+    ov.append(["Environment", "Reference", "Commit", "Native Toolkit build", "Critical", "Warning"])
+    for c in ov[ov.max_row]:
+        c.fill, c.font = header_fill, header_font
+    for key in info.get("environments", []):
+        meta = env_meta.get(key, {})
+        nat = native.get(key, {})
+        env_ready = [r for r in ready if r.get("environment") == key]
+        ov.append([key, meta.get("label", ""), (meta.get("sha") or "")[:10],
+                   nat.get("status", "not_run"),
+                   sum(1 for r in env_ready if r.get("severity") == "critical"),
+                   sum(1 for r in env_ready if r.get("severity") == "warning")])
+    ov.append([])
+    ov.append(["Source", "Target", "Status", "Differences", "Expected", "Unexpected",
+               "Unclassified", "Critical", "Warning"])
+    for c in ov[ov.max_row]:
+        c.fill, c.font = header_fill, header_font
+    for r in rows:
+        ov.append([r.get("source"), r.get("target"), r.get("status"), r.get("differences"),
+                   r.get("expected"), r.get("unexpected"), r.get("unclassified"),
+                   r.get("critical_differences"), r.get("warning_differences")])
+    ov.append([])
+    for line in [
+        "Read-only: no CDF or Git changes. Nothing is blocked; findings are for review.",
+        "Severity: critical = must fix before deploying; warning = review; info = expected or context.",
+        "Classification: expected = explained by config or an override; unexpected = other environments "
+        "agree with one side; unclassified = no basis found (a person must decide).",
+        "Not verified in this run: live CDF resources and permissions (only Toolkit files are read). "
+        "See the Readiness sheet for the list.",
+    ]:
+        ov.append([line])
+    ov.column_dimensions["A"].width = 26
+    for col in "BCDEFGHI":
+        ov.column_dimensions[col].width = 22
+
+    issues = collect_issues(diffs, ready)
+    issue_cols = ["severity", "pair", "kind", "category", "classification", "environment",
+                  "resource_type", "resource_id", "path", "source_value", "target_value", "message"]
+    sheet(wb, "Issues", issue_cols, issues, sev_col=0)
+
+    diff_cols = ["pair", "severity", "classification", "category", "source_env", "target_env",
+                 "resource_type", "resource_id", "path", "change", "source_value", "target_value", "basis"]
+    sheet(wb, "All differences", diff_cols, diffs, sev_col=1)
+
+    ready_cols = ["pair", "severity", "category", "environment", "resource_type", "resource_id", "message"]
+    sheet(wb, "Readiness", ready_cols, ready, sev_col=1)
+
+    code = [d for d in diffs if d.get("detail")]
+    sheet(wb, "Code diffs", ["pair", "resource_type", "resource_id", "path", "detail"], code)
+
+    env_rows = []
+    for key in info.get("environments", []):
+        meta = env_meta.get(key, {})
+        env_rows.append({"environment": key, "reference": meta.get("label", ""),
+                         "commit": meta.get("sha") or "",
+                         "variables": len(meta.get("variable_names", [])),
+                         "parse_problems": "; ".join(meta.get("parse_problems", [])),
+                         "native_build": native.get(key, {}).get("status", "not_run")})
+    sheet(wb, "Environments", ["environment", "reference", "commit", "variables",
+                               "parse_problems", "native_build"], env_rows)
+
+    sheet(wb, "Run info", ["key", "value"],
+          [{"key": k, "value": json.dumps(v, default=str)} for k, v in info.items()])
+
+    out = batch / "governance_report.xlsx"
+    wb.save(out)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate all environment governance outputs for a CDF project.")
     parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parent,
@@ -261,6 +465,10 @@ def main(argv: list[str] | None = None) -> int:
         info["started_utc"] = _utc()
 
         rows: list[dict] = []
+        all_diffs: list[dict] = []
+        all_ready: list[dict] = []
+        env_meta: dict = {}
+        native_cache: dict = {}  # each environment's Toolkit build runs once per run
         exit_code = 0
         critical_total = 0
         keys = [e.key for e in cfg.environments]
@@ -269,7 +477,8 @@ def main(argv: list[str] | None = None) -> int:
             row = {"source": src, "target": tgt}
             try:
                 rep = tool.run_comparison(cfg, src, tgt, ref=args.ref, offline=args.offline,
-                                          native=not args.no_native, command="governance-report")
+                                          native=not args.no_native, command="governance-report",
+                                          native_cache=native_cache)
                 s = rep["summary"]
                 crit_d = s["by_severity"]["critical"]
                 crit_r = s["readiness_by_severity"]["critical"]
@@ -289,6 +498,11 @@ def main(argv: list[str] | None = None) -> int:
                     "run_folder": Path(rep["outputs"][0]).parent.name,
                 })
                 info.setdefault("notes", []).extend(n for n in rep["notes"] if n not in info["notes"])
+                pair = f"{src} -> {tgt}"
+                all_diffs.extend({**d, "pair": pair} for d in rep["differences"])
+                all_ready.extend({**r, "pair": pair} for r in rep["readiness"])
+                for env_key, meta in rep["environments"].items():
+                    env_meta.setdefault(env_key, meta)
                 print(f"[ok]    {src} -> {tgt}: {s['differences_total']} differences, "
                       f"{crit_d + crit_r} critical")
             except ToolError as exc:
@@ -299,6 +513,12 @@ def main(argv: list[str] | None = None) -> int:
 
         info["finished_utc"] = _utc()
         outputs = write_summaries(batch, rows, info)
+        consolidated = write_consolidated(batch, rows, all_diffs, all_ready, native_cache, env_meta, info)
+        if consolidated:
+            outputs.append(consolidated)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):  # shown on the CI run page when run in a pipeline
+            write_step_summary(os.environ["GITHUB_STEP_SUMMARY"], batch, rows, all_diffs, all_ready,
+                               native_cache, info)
         print(f"\nAll outputs written to: {batch}")
         for p in outputs:
             print(f"  {p.name}")
