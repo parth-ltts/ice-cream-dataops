@@ -1,0 +1,5 @@
+severity,category,environment,resource_type,resource_id,message
+info,environment-variables,test,,,"Deployment needs environment variables (names only, values not read): CDF_PROJECT, DATA_DEVELOPER_SOURCE_ID, DATA_PIPELINE_OEE_CLIENT_ID, DATA_PIPELINE_OEE_CLIENT_SECRET, DATA_PIPELINE_OEE_SOURCE_ID, ICAPI_EXTRACTORS_CLIENT_ID, ICAPI_EXTRACTORS_CLIENT_SECRET, ICAPI_EXTRACTORS_SOURCE_ID, IDP_SCOPES, IDP_TOKEN_URL"
+info,unverified,test,,,Required CDF permissions were not verified: this offline run does not call CDF
+info,unverified,test,,,Live CDF resources were not read: only Toolkit files were compared
+info,native-validation,test,,,Native Toolkit validation not_run: disabled in config
