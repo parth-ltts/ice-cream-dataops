@@ -7,8 +7,9 @@
   ],
   "source": "git: C:\\Users\\40907289\\OneDrive - LTTS\\V1\\ice-cream-dataops @ main",
   "notes": [
-    "uncommitted changes exist; they are NOT part of this report (only commits are read)"
+    "uncommitted changes exist; they are NOT part of this report (only commits are read)",
+    "Toolkit CLI 'cdf' not on PATH: the dry run is disabled (pip install cognite-toolkit==<version>)"
   ],
-  "started_utc": "2026-12-16T13:02:29+00:00",
-  "finished_utc": "2026-12-16T13:02:33+00:00"
+  "started_utc": "2026-12-17T04:31:05+00:00",
+  "finished_utc": "2026-12-17T04:31:09+00:00"
 }

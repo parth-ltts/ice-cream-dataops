@@ -1,7 +1,7 @@
 {
   "run": {
-    "run_id": "20261216T130229Z_prod_vs_test_9e25e7",
-    "started_utc": "2026-12-16T13:02:29+00:00",
+    "run_id": "20261217T043105Z_prod_vs_test_16e975",
+    "started_utc": "2026-12-17T04:31:05+00:00",
     "user": "40907289",
     "tool_version": "1.0.0",
     "project": "ice-cream-dataops",
@@ -13,7 +13,7 @@
   "environments": {
     "prod": {
       "label": "main",
-      "sha": "367b69546e182fec17a1bb445eb5ea03a246287a",
+      "sha": "26827268ac31813b718b03f9a1afa859d84f1968",
       "variable_names": [
         "cdfProjectName",
         "data_developer_source_id",
@@ -33,13 +33,15 @@
         "uc_oee_ds_external_id"
       ],
       "parse_problems": [
-        "skipped binary or large file: governance_reports/batch_20261216T121321Z/20261216T121321Z_prod_vs_test_d79aab/comparison.xlsx",
-        "skipped binary or large file: governance_reports/batch_20261216T121321Z/summary_all_pairs.xlsx"
+        "skipped binary or large file: governance_reports/batch_20261216T130229Z/20261216T130229Z_prod_vs_test_9e25e7/comparison.xlsx",
+        "skipped binary or large file: governance_reports/batch_20261216T130229Z/governance_report.xlsx",
+        "skipped binary or large file: governance_reports/batch_20261216T130229Z/summary_all_pairs.xlsx",
+        "skipped binary or large file: governance_reports/repo_review_20261216T181509.xlsx"
       ]
     },
     "test": {
       "label": "main",
-      "sha": "367b69546e182fec17a1bb445eb5ea03a246287a",
+      "sha": "26827268ac31813b718b03f9a1afa859d84f1968",
       "variable_names": [
         "cdfProjectName",
         "data_developer_source_id",
@@ -59,8 +61,10 @@
         "uc_oee_ds_external_id"
       ],
       "parse_problems": [
-        "skipped binary or large file: governance_reports/batch_20261216T121321Z/20261216T121321Z_prod_vs_test_d79aab/comparison.xlsx",
-        "skipped binary or large file: governance_reports/batch_20261216T121321Z/summary_all_pairs.xlsx"
+        "skipped binary or large file: governance_reports/batch_20261216T130229Z/20261216T130229Z_prod_vs_test_9e25e7/comparison.xlsx",
+        "skipped binary or large file: governance_reports/batch_20261216T130229Z/governance_report.xlsx",
+        "skipped binary or large file: governance_reports/batch_20261216T130229Z/summary_all_pairs.xlsx",
+        "skipped binary or large file: governance_reports/repo_review_20261216T181509.xlsx"
       ]
     }
   },
@@ -70,24 +74,70 @@
     "target": "test",
     "resources_in_source": 27,
     "resources_in_target": 27,
-    "differences_total": 0,
+    "differences_total": 3,
     "by_classification": {
-      "expected": 0,
+      "expected": 3,
       "unexpected": 0,
       "unclassified": 0
     },
     "by_severity": {
       "critical": 0,
       "warning": 0,
-      "info": 0
+      "info": 3
     },
     "readiness_by_severity": {
       "critical": 0,
       "warning": 0,
-      "info": 3
+      "info": 5
     }
   },
-  "differences": [],
+  "differences": [
+    {
+      "source_env": "prod",
+      "target_env": "test",
+      "resource_type": "environment",
+      "resource_id": "config",
+      "path": "environment.name",
+      "change": "value_modified",
+      "source_value": "prod",
+      "target_value": "test",
+      "classification": "expected",
+      "basis": "name identifies each environment; prod and test differ by design",
+      "category": "value",
+      "severity": "info",
+      "detail": null
+    },
+    {
+      "source_env": "prod",
+      "target_env": "test",
+      "resource_type": "environment",
+      "resource_id": "config",
+      "path": "environment.project",
+      "change": "value_modified",
+      "source_value": "cdf-bootcamp-06-prod",
+      "target_value": "cdf-bootcamp-06-test",
+      "classification": "expected",
+      "basis": "project identifies each environment; prod and test differ by design",
+      "category": "value",
+      "severity": "info",
+      "detail": null
+    },
+    {
+      "source_env": "prod",
+      "target_env": "test",
+      "resource_type": "environment",
+      "resource_id": "config",
+      "path": "environment.validation-type",
+      "change": "value_modified",
+      "source_value": "prod",
+      "target_value": "test",
+      "classification": "expected",
+      "basis": "validation-type identifies each environment; prod and test differ by design",
+      "category": "value",
+      "severity": "info",
+      "detail": null
+    }
+  ],
   "readiness": [
     {
       "severity": "info",
@@ -112,6 +162,22 @@
       "resource_type": null,
       "resource_id": null,
       "message": "Live CDF resources were not read: only Toolkit files were compared"
+    },
+    {
+      "severity": "info",
+      "category": "native-validation",
+      "environment": "test",
+      "resource_type": null,
+      "resource_id": null,
+      "message": "Native Toolkit dry run not run: disabled in config"
+    },
+    {
+      "severity": "info",
+      "category": "native-validation",
+      "environment": "prod",
+      "resource_type": null,
+      "resource_id": null,
+      "message": "Native Toolkit dry run not run: disabled in config"
     }
   ],
   "sequence": [],

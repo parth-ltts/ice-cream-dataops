@@ -1,0 +1,4 @@
+source_env,target_env,resource_type,resource_id,path,change,source_value,target_value,classification,severity,category,basis
+prod,test,environment,config,environment.name,value_modified,prod,test,expected,info,value,name identifies each environment; prod and test differ by design
+prod,test,environment,config,environment.project,value_modified,cdf-bootcamp-06-prod,cdf-bootcamp-06-test,expected,info,value,project identifies each environment; prod and test differ by design
+prod,test,environment,config,environment.validation-type,value_modified,prod,test,expected,info,value,validation-type identifies each environment; prod and test differ by design

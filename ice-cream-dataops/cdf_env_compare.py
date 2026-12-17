@@ -46,6 +46,8 @@ DEFAULT_SOURCE_CODE = {"functions": "functions/{externalId}"}
 TOOLKIT_TYPE_ORDER = ["auth", "spaces", "data_sets", "raw", "data_models", "containers", "views",
                       "functions", "transformations", "extraction_pipelines", "hosted_extractors", "workflows"]
 TOOLKIT_IGNORED_FILES = {"module.toml"}
+# config.<env>.yaml -> environment keys that identify the environment (they differ by design).
+CONFIG_IDENTITY_KEYS = ("name", "project", "validation-type")
 # Spaces owned by Cognite (system data models). References to them are not project dependencies.
 EXTERNAL_SPACE_PREFIXES = ("cdf_",)
 TOOLKIT_TEMPLATE_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
@@ -403,6 +405,7 @@ class EnvModel:
     item_module: dict[tuple[str, str], str] = field(default_factory=dict)  # resource -> module root
     env_refs: set[str] = field(default_factory=set)                    # environment variables the config needs
     project: str | None = None                                         # environment.project from config.<env>.yaml
+    environment: dict[str, str] = field(default_factory=dict)          # CONFIG_IDENTITY_KEYS from config.<env>.yaml
 
 
 def flatten(node: Any, prefix: str = "") -> dict[str, Any]:
@@ -605,6 +608,8 @@ def build_toolkit_model(key: str, files: dict[str, str], cfg: ProjectConfig, lab
         return m
     env_block = data.get("environment") if isinstance(data.get("environment"), dict) else {}
     m.project = _opt_str(env_block.get("project"))
+    m.environment = {k: str(env_block[k]) for k in CONFIG_IDENTITY_KEYS
+                     if env_block.get(k) not in (None, "")}
     selected = env_block.get("selected") or []
     if not isinstance(selected, list):
         m.problems.append(f"{cfg_name}: environment.selected must be a list")
@@ -826,10 +831,66 @@ def _classify_value(src: EnvModel, tgt: EnvModel, others: list[EnvModel], rtype:
     return "unclassified", "No Toolkit variable, override or other environment explains this difference"
 
 
+def compare_config(src: EnvModel, tgt: EnvModel, cfg: ProjectConfig) -> list[dict]:
+    """Differences in config.<env>.yaml itself: environment identity, selected modules, variables."""
+    out: list[dict] = []
+    if src.selected is None or tgt.selected is None:
+        return out  # folder layout: there is no config.<env>.yaml to compare
+
+    def add(path: str, sv: Any, tv: Any, cls: str, basis: str) -> None:
+        change = ("property_only_in_source" if tv is MISSING else
+                  "property_only_in_target" if sv is MISSING else "value_modified")
+        out.append(_make_diff(src, tgt, "environment", "config", path, change, sv, tv, cls, basis, "value"))
+
+    def override(path: str) -> str | None:
+        return _override_reason(cfg.overrides, src.key, tgt.key, "environment", "config", path)
+
+    for key in sorted(set(src.environment) | set(tgt.environment)):
+        sv = src.environment.get(key, MISSING)
+        tv = tgt.environment.get(key, MISSING)
+        if _same(sv, tv):
+            continue
+        path = f"environment.{key}"
+        if (reason := override(path)) is not None:
+            add(path, sv, tv, "expected", f"Developer override: {reason}")
+        elif sv is MISSING or tv is MISSING:
+            add(path, sv, tv, "unclassified", f"{key} is set in only one environment")
+        else:
+            add(path, sv, tv, "expected", f"{key} identifies each environment; {src.key} and {tgt.key} differ by design")
+
+    for module in sorted(src.selected ^ tgt.selected):
+        in_src = module in src.selected
+        path = f"selected.{module}"
+        sv = True if in_src else MISSING
+        tv = MISSING if in_src else True
+        present, absent = (src, tgt) if in_src else (tgt, src)
+        if (reason := override(path)) is not None:
+            add(path, sv, tv, "expected", f"Developer override: {reason}")
+        else:
+            add(path, sv, tv, "expected",
+                f"module '{module}' is selected in {present.key} only (config.{absent.key}.yaml); "
+                f"its resources are not deployed to {absent.key}")
+
+    for name in sorted(set(src.variables) | set(tgt.variables)):
+        sv = src.variables.get(name, MISSING)
+        tv = tgt.variables.get(name, MISSING)
+        if _same(sv, tv):
+            continue
+        path = f"variables.{name}"
+        if (reason := override(path)) is not None:
+            add(path, sv, tv, "expected", f"Developer override: {reason}")
+        elif sv is MISSING or tv is MISSING:
+            present = src.key if sv is not MISSING else tgt.key
+            add(path, sv, tv, "unclassified", f"variable is defined in {present} only")
+        else:
+            add(path, sv, tv, "expected", f"Toolkit variable '{name}' is set per environment and differs between {src.key} and {tgt.key}")
+    return out
+
+
 def compare_pair(models: dict[str, EnvModel], src_key: str, tgt_key: str, cfg: ProjectConfig) -> list[dict]:
     src, tgt = models[src_key], models[tgt_key]
     others = [m for k, m in models.items() if k not in (src_key, tgt_key)]
-    out: list[dict] = []
+    out: list[dict] = compare_config(src, tgt, cfg)
     for rtype in compare_types(models, cfg):
         s_ids = src.identities.get(rtype, set())
         t_ids = tgt.identities.get(rtype, set())

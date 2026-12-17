@@ -245,7 +245,7 @@ def write_summaries(batch: Path, rows: list[dict], info: dict) -> list[Path]:
     except ImportError:
         return written
     wb = openpyxl.Workbook()
-    wb.active.title = "Summary"
+    wb.remove(wb.active)  # drop the default blank sheet; _sheet() creates "Summary" with the data
     tool._sheet(wb, "Summary", cols, rows)
     tool._sheet(wb, "Run info", ["key", "value"],
                 [{"key": k, "value": json.dumps(v, default=str)} for k, v in info.items()])
