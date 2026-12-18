@@ -226,20 +226,6 @@ def write_summaries(batch: Path, rows: list[dict], info: dict) -> list[Path]:
     (batch / "run_info.json").write_text(json.dumps(info, indent=2, default=str), encoding="utf-8")
     written.append(batch / "run_info.json")
 
-    head = "".join(f"<th>{html.escape(c)}</th>" for c in cols)
-    body = "".join("<tr>" + "".join(f"<td>{html.escape(str(r.get(c) if r.get(c) is not None else ''))}</td>"
-                                    for c in cols) + "</tr>" for r in rows)
-    notes = "".join(f"<li>{html.escape(n)}</li>" for n in info.get("notes", []))
-    page = (f"<!doctype html><meta charset='utf-8'><title>Environment governance report</title>"
-            f"<style>body{{font-family:Segoe UI,Arial,sans-serif;margin:24px}}table{{border-collapse:collapse}}"
-            f"td,th{{border:1px solid #bbb;padding:4px 8px;font-size:13px}}th{{background:#eee}}</style>"
-            f"<h1>Environment governance report</h1><p>Generated {_utc()} | {html.escape(info.get('source', ''))}</p>"
-            f"<p>Read-only: no CDF or Git changes. Findings are informational; nothing is blocked.</p>"
-            f"<ul>{notes}</ul><table><tr>{head}</tr>{body}</table>")
-    html_path = batch / "summary.html"
-    html_path.write_text(page, encoding="utf-8")
-    written.append(html_path)
-
     try:
         import openpyxl
     except ImportError:
@@ -285,6 +271,396 @@ def collect_issues(diffs: list[dict], ready: list[dict]) -> list[dict]:
                            "target_value": "", "message": r.get("message")})
     issues.sort(key=lambda i: (SEVERITY_RANK.get(i["severity"], 9), i["pair"], i["category"] or ""))
     return issues
+
+
+DASHBOARD_CSS = """
+:root{--ink:#1d2433;--muted:#6b7385;--line:#e3e7ef;--bg:#f4f6fa;--card:#fff;--crit:#b71c1c;--warn:#9a5b00;--info:#4a5a78;--ok:#2e7d32;--brand:#1f3a5f}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 "Segoe UI",Arial,sans-serif;color:var(--ink);background:var(--bg)}
+header{background:var(--brand);color:#fff;padding:22px 32px}
+header h1{margin:0 0 6px;font-size:22px;font-weight:600}
+header p{margin:2px 0;opacity:.88;font-size:13px}
+main{padding:24px 32px;max-width:1400px;margin:0 auto}
+.note{background:#fff8e1;border:1px solid #f0d98a;border-radius:8px;padding:10px 14px;margin:0 0 20px;font-size:13px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:24px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.card .n{font-size:26px;font-weight:600}
+.card .l{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.card.crit .n{color:var(--crit)}
+.card.warn .n{color:var(--warn)}
+section.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:24px}
+section.panel h2{font-size:16px;margin:0;padding:14px 18px;border-bottom:1px solid var(--line)}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 18px;border-bottom:1px solid var(--line)}
+.toolbar input{flex:1;min-width:220px;padding:7px 10px;border:1px solid #c9d0dd;border-radius:6px;font:inherit}
+.toolbar button{border:1px solid #c9d0dd;background:#fff;border-radius:14px;padding:4px 12px;cursor:pointer;font:inherit;font-size:12px}
+.toolbar button.on{background:var(--brand);color:#fff;border-color:var(--brand)}
+.count{color:var(--muted);font-size:12px;margin-left:auto}
+.wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;font-size:13px}
+th{background:#f0f3f9;font-weight:600;white-space:nowrap}
+td{word-break:break-word;max-width:460px}
+code{font-family:Consolas,monospace;font-size:12px}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;text-transform:uppercase;white-space:nowrap}
+.sev-critical{background:#fde2e2;color:var(--crit)}
+.sev-warning{background:#fff1d6;color:var(--warn)}
+.sev-info{background:#e7ebf3;color:var(--info)}
+.cls-expected{background:#e6f4ea;color:var(--ok)}
+.cls-unexpected{background:#fff1d6;color:var(--warn)}
+.cls-unclassified{background:#fde2e2;color:var(--crit)}
+.status-ok{color:var(--ok);font-weight:600}
+.status-error{color:var(--crit);font-weight:600}
+.empty{padding:18px;color:var(--muted)}
+.body{padding:12px 18px}
+.body li{margin:4px 0}
+details summary{cursor:pointer;color:var(--brand)}
+pre.diff{background:#0f1722;color:#e6edf3;padding:10px;border-radius:6px;overflow:auto;font-size:12px;white-space:pre}
+footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
+.tabs{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:20px;border-bottom:2px solid var(--line)}
+.tabs button{border:0;background:none;padding:10px 16px;cursor:pointer;font:inherit;color:var(--muted);border-bottom:3px solid transparent;margin-bottom:-2px}
+.tabs button.on{color:var(--brand);border-bottom-color:var(--brand);font-weight:600}
+.tabpane{display:none}
+.tabpane.on{display:block}
+.help-wrap{display:grid;grid-template-columns:230px 1fr;gap:20px;align-items:start}
+.help-nav{position:sticky;top:12px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+.help-q{width:100%;padding:7px 10px;border:1px solid #c9d0dd;border-radius:6px;font:inherit;margin-bottom:10px}
+.help-links a{display:block;padding:6px 8px;border-radius:6px;color:var(--ink);text-decoration:none;font-size:13px}
+.help-links a:hover{background:#eef2fa;color:var(--brand)}
+.help-intro{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--brand);border-radius:10px;padding:14px 18px;margin-bottom:16px}
+.help-intro h2{margin:0 0 6px;font-size:16px}
+.help-intro ol{margin:0;padding-left:20px}
+.help-intro li{margin:3px 0}
+.help-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:16px}
+.help-card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;scroll-margin-top:12px}
+.help-card h3{margin:0 0 8px;font-size:15px;color:var(--brand)}
+.term{display:grid;grid-template-columns:minmax(150px,max-content) 1fr;gap:12px;padding:7px 0;border-top:1px solid var(--line)}
+.term .k{font-weight:600;font-family:Consolas,monospace;font-size:12px;word-break:break-word}
+.term .v{font-size:13px;color:#333}
+@media (max-width:900px){.help-wrap{grid-template-columns:1fr}.help-nav{position:static}}
+"""
+
+DASHBOARD_JS = """
+document.querySelectorAll('.tabs button').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    document.querySelectorAll('.tabs button').forEach(function (x) { x.classList.toggle('on', x === btn); });
+    document.querySelectorAll('.tabpane').forEach(function (p) {
+      p.classList.toggle('on', p.id === btn.getAttribute('data-tab'));
+    });
+  });
+});
+var helpSearch = document.querySelector('.help-q');
+if (helpSearch) {
+  helpSearch.addEventListener('input', function () {
+    var q = helpSearch.value.toLowerCase();
+    document.querySelectorAll('.help-card').forEach(function (card) {
+      var any = false;
+      card.querySelectorAll('.term').forEach(function (t) {
+        var ok = t.textContent.toLowerCase().indexOf(q) !== -1;
+        t.style.display = ok ? '' : 'none';
+        if (ok) { any = true; }
+      });
+      card.style.display = any ? '' : 'none';
+    });
+  });
+}
+document.querySelectorAll('section.panel[data-table]').forEach(function (sec) {
+  var rows = sec.querySelectorAll('tbody tr');
+  var count = sec.querySelector('.count');
+  var box = sec.querySelector('.q');
+  function apply() {
+    var q = box.value.toLowerCase();
+    var sev = sec.getAttribute('data-sev') || '';
+    var shown = 0;
+    rows.forEach(function (tr) {
+      var ok = tr.textContent.toLowerCase().indexOf(q) !== -1 && (!sev || tr.getAttribute('data-sev') === sev);
+      tr.style.display = ok ? '' : 'none';
+      if (ok) { shown++; }
+    });
+    count.textContent = shown + ' of ' + rows.length + ' shown';
+  }
+  box.addEventListener('input', apply);
+  sec.querySelectorAll('button[data-sev]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      sec.setAttribute('data-sev', b.getAttribute('data-sev'));
+      sec.querySelectorAll('button[data-sev]').forEach(function (x) { x.classList.toggle('on', x === b); });
+      apply();
+    });
+  });
+  apply();
+});
+"""
+
+
+def _h(value: object) -> str:
+    return html.escape("" if value is None else str(value))
+
+
+def _badge(kind: str, text: Any) -> str:
+    return f'<span class="badge {kind}">{_h(text)}</span>'
+
+
+def _panel(sid: str, title: str, headers: list[str], body: list[tuple[str, list[str]]], *,
+           sev_filter: bool) -> str:
+    """body rows are (severity or '', already-escaped cells)."""
+    buttons = ""
+    if sev_filter:
+        buttons = '<button class="on" data-sev="">All</button>' + "".join(
+            f'<button data-sev="{s}">{s.title()}</button>' for s in ("critical", "warning", "info"))
+    head = "".join(f"<th>{_h(h)}</th>" for h in headers)
+    if body:
+        trs = "".join(f'<tr data-sev="{_h(sev)}">' + "".join(f"<td>{c}</td>" for c in cells) + "</tr>"
+                      for sev, cells in body)
+        table = f'<div class="wrap"><table><thead><tr>{head}</tr></thead><tbody>{trs}</tbody></table></div>'
+    else:
+        table = '<div class="empty">Nothing to show.</div>'
+    return (f'<section class="panel" data-table id="{sid}"><h2>{_h(title)}</h2>'
+            f'<div class="toolbar"><input class="q" type="search" placeholder="Search this table">{buttons}'
+            f'<span class="count"></span></div>{table}</section>')
+
+
+HELP_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
+    ("Summary cards", [
+        ("Environments", "How many environments were found in the project (one per config.<env>.yaml or environment folder)."),
+        ("Pairs compared", "How many environment pairs were compared successfully. Every pair is compared once."),
+        ("Differences", "Total differences found across all pairs, including the expected ones."),
+        ("Critical", "Findings that must be fixed before deploying."),
+        ("Warning", "Findings a person should review before deploying."),
+        ("Unclassified", "Differences that no config value, override or other environment explains. A person must decide whether they are acceptable."),
+    ]),
+    ("Environment pairs table", [
+        ("Pair", "Source → target. The source is the reference; the target is checked against it."),
+        ("Status", "ok = the comparison finished. error = the pair could not be compared; see Details."),
+        ("Differences", "Total differences for the pair."),
+        ("Expected / Unexpected / Unclassified", "How many differences fall in each classification (see Classification below)."),
+        ("Critical / Warning", "How many critical and warning findings the pair has (differences and readiness together)."),
+        ("Native build", "Result of the Toolkit dry run for the target: passed, not_run (dry run disabled, or the Toolkit CLI is not installed), or the reported failure."),
+        ("Details", "The Git reference of each side (branch and short commit), or the error message if the pair failed."),
+    ]),
+    ("Environments table", [
+        ("Environment", "The environment key, taken from its config file or folder name."),
+        ("Reference", "The Git branch or commit the environment was read from."),
+        ("Native Toolkit build", "Result of the Toolkit dry run for this environment (same values as above)."),
+        ("Critical / Warning", "Readiness findings for this environment only."),
+    ]),
+    ("Issues and tables: columns", [
+        ("Severity", "critical, warning or info. Click a severity button above a table to filter by it."),
+        ("Pair", "The environment pair the row belongs to (source → target)."),
+        ("Kind", "Difference = found by comparing the two environments. Readiness = found by a deployment check."),
+        ("Category", "What kind of change it is (see Categories below)."),
+        ("Classification", "Whether the difference is expected, unexpected or unclassified (see Classification below)."),
+        ("Environment", "The environment the finding is about, for readiness findings."),
+        ("Resource", "The resource type and its name or ID, shown as type / id. For a versioned resource the id includes the version."),
+        ("Path", "The property path inside the resource, for example authentication.scopes. Empty when the whole resource is affected."),
+        ("Detail / Basis", "Plain-language reason for the row. Code differences have a 'Show code diff' section."),
+        ("Source value / Target value", "The value in the source and target environment. 'present' means the item exists but has no value to show. Empty means it is missing on that side. Secret-looking values are masked."),
+        ("Change", "What changed (see Change values below)."),
+    ]),
+    ("Severity", [
+        ("critical", "Must be fixed before deploying. For example, a breaking change or a missing dependency."),
+        ("warning", "Review it. The deployment may work, but the difference is not explained."),
+        ("info", "Expected or context only. Nothing needs fixing."),
+    ]),
+    ("Classification", [
+        ("expected", "Explained by the config (for example a different project ID per environment), by a module that is only deployed to some environments, or by a developer override."),
+        ("unexpected", "Another environment agrees with one side, so this side is the odd one out. Or, with --live, the live CDF project disagrees with the Toolkit files."),
+        ("unclassified", "No config value, override or other environment explains it. A person must decide."),
+    ]),
+    ("Change values", [
+        ("value_modified", "The property exists on both sides with different values."),
+        ("property_only_in_source / _in_target", "The property exists on one side only."),
+        ("resource_missing_in_target", "The resource exists in the source but not in the target."),
+        ("resource_extra_in_target", "The resource exists only in the target. Re-syncing the target from the source would remove it."),
+        ("code_file_modified", "A source code file next to a resource (for example SQL or function code) differs. The Show code diff section shows the change."),
+        ("code_file_only_in_source / _in_target", "A source code file exists on one side only."),
+        ("defined_in_git_not_in_live", "Only with --live: the Toolkit files define it, but it is not in the live CDF project (not deployed, or deleted in CDF)."),
+        ("live_not_in_git", "Only with --live: it exists in the live CDF project but not in the Toolkit files (created by hand, or removed from the code)."),
+    ]),
+    ("Categories", [
+        ("resource", "A whole resource is missing or extra on one side."),
+        ("value", "A property value or a property that exists on one side only."),
+        ("dependency", "A reference to another resource (for example a data set or a space) differs or is missing."),
+        ("breaking", "A change that would break an existing deployment, such as a container property type change."),
+        ("source_code", "A source code file next to a resource differs."),
+        ("live", "Compared against the live CDF project (only with --live)."),
+    ]),
+    ("Readiness categories", [
+        ("unresolved-variable", "A Toolkit variable is used but not defined in that environment."),
+        ("dangling-reference", "A resource refers to something that is not defined in the target or the source."),
+        ("deployment-sequence", "A resource must be created in the target before a resource that depends on it."),
+        ("breaking-change", "A breaking change that is not explained by config or an override."),
+        ("potentially-destructive", "A resource exists only in the target. Re-syncing the target from the source would remove it."),
+        ("environment-variables", "Environment variable names the deployment needs. Only the names are shown, never the values."),
+        ("native-validation", "The Toolkit dry run was not run, or reported a result."),
+        ("live-read", "The live CDF project could not be read (for example missing credentials), or was read successfully (only with --live)."),
+        ("unverified", "Something this run did not check, such as CDF permissions beyond read access."),
+    ]),
+    ("Other terms", [
+        ("Toolkit files", "The configuration files in Git: config.<env>.yaml and the modules folder."),
+        ("Not verified", "Checks this run did not perform. Always listed at the bottom of the Run information tab."),
+        ("Read-only", "The report never changes CDF or Git. Nothing is deployed or blocked."),
+    ]),
+]
+
+
+HELP_INTRO = [
+    "Start on the Overview tab and check the Critical and Warning counts.",
+    "Open Issues to see what needs attention, most severe first.",
+    "Use Differences for every change, and Readiness for deployment checks.",
+    "Unclassified rows need a person to decide. Expected rows are explained by the config.",
+]
+
+
+def _help_html() -> str:
+    nav = "".join(f'<a href="#h-{i}">{_h(title)}</a>' for i, (title, _) in enumerate(HELP_SECTIONS))
+    cards = []
+    for i, (title, items) in enumerate(HELP_SECTIONS):
+        terms = "".join(f'<div class="term"><div class="k">{_h(term)}</div><div class="v">{_h(text)}</div></div>'
+                        for term, text in items)
+        cards.append(f'<article class="help-card" id="h-{i}"><h3>{_h(title)}</h3>{terms}</article>')
+    steps = "".join(f"<li>{_h(s)}</li>" for s in HELP_INTRO)
+    return (
+        '<div class="help-wrap">'
+        '<aside class="help-nav"><input class="help-q" type="search" placeholder="Search help">'
+        f'<div class="help-links">{nav}</div></aside>'
+        '<div>'
+        f'<div class="help-intro"><h2>How to read this report</h2><ol>{steps}</ol></div>'
+        f'<div class="help-cards">{"".join(cards)}</div>'
+        '</div></div>')
+
+
+def write_dashboard(batch: Path, rows: list[dict], diffs: list[dict], ready: list[dict],
+                    native: dict, env_meta: dict, info: dict) -> Path:
+    """One self-contained HTML page for the whole run (works offline): overview, pairs,
+    environments, issues, every difference, readiness findings and run information."""
+    ok_rows = [r for r in rows if r.get("status") == "ok"]
+    all_items = diffs + ready
+
+    def count(sev: str) -> int:
+        return sum(1 for i in all_items if i.get("severity") == sev)
+
+    unclassified = sum(1 for d in diffs if d.get("classification") == "unclassified")
+    cards = [
+        ("Environments", len(info.get("environments", [])), ""),
+        ("Pairs compared", len(ok_rows), ""),
+        ("Differences", len(diffs), ""),
+        ("Critical", count("critical"), "crit"),
+        ("Warning", count("warning"), "warn"),
+        ("Unclassified", unclassified, "warn" if unclassified else ""),
+    ]
+    cards_html = "".join(f'<div class="card {cls}"><div class="n">{n}</div><div class="l">{_h(label)}</div></div>'
+                         for label, n, cls in cards)
+
+    pair_body = []
+    for r in rows:
+        if r.get("status") == "ok":
+            details = f"{r.get('source_ref', '')} → {r.get('target_ref', '')}"
+            status = '<span class="status-ok">ok</span>'
+        else:
+            details = r.get("error", "")
+            status = '<span class="status-error">error</span>'
+        pair_body.append(("", [
+            _h(f"{r.get('source')} → {r.get('target')}"), status, _h(r.get("differences", "")),
+            _h(r.get("expected", "")), _h(r.get("unexpected", "")), _h(r.get("unclassified", "")),
+            _h(r.get("critical_differences", "")), _h(r.get("warning_differences", "")),
+            _h(r.get("native_validation", "")), _h(details)]))
+    pairs = _panel("pairs", "Environment pairs",
+                   ["Pair", "Status", "Differences", "Expected", "Unexpected", "Unclassified",
+                    "Critical", "Warning", "Native build", "Details"], pair_body, sev_filter=False)
+
+    env_body = []
+    for key in info.get("environments", []):
+        meta = env_meta.get(key, {})
+        env_ready = [r for r in ready if r.get("environment") == key]
+        sha = (meta.get("sha") or "")[:10]
+        env_body.append(("", [
+            _h(key), _h(f"{meta.get('label', '')}" + (f" ({sha})" if sha else "")),
+            _h(native.get(key, {}).get("status", "not_run")),
+            _h(sum(1 for r in env_ready if r.get("severity") == "critical")),
+            _h(sum(1 for r in env_ready if r.get("severity") == "warning"))]))
+    envs = _panel("envs", "Environments", ["Environment", "Reference", "Native Toolkit build", "Critical", "Warning"],
+                  env_body, sev_filter=False)
+
+    issue_body = []
+    for i in collect_issues(diffs, ready):
+        issue_body.append((i.get("severity") or "", [
+            _badge(f"sev-{i.get('severity')}", i.get("severity")), _h(i.get("pair")), _h(i.get("kind")),
+            _h(i.get("category")),
+            _badge(f"cls-{i.get('classification')}", i.get("classification")) if i.get("classification") else "",
+            _h(i.get("environment")),
+            _h(f"{i.get('resource_type') or ''} / {i.get('resource_id') or ''}".strip(" /")),
+            _h(i.get("path")), _h(i.get("message"))]))
+    issues = _panel("issues", "Issues to review",
+                    ["Severity", "Pair", "Kind", "Category", "Classification", "Environment", "Resource", "Path",
+                     "Detail"], issue_body, sev_filter=True)
+
+    diff_body = []
+    for d in sorted(diffs, key=lambda x: (SEVERITY_RANK.get(x.get("severity"), 9), x.get("pair", ""))):
+        basis = _h(d.get("basis"))
+        if d.get("detail"):
+            basis += f'<details><summary>Show code diff</summary><pre class="diff">{_h(d["detail"])}</pre></details>'
+        diff_body.append((d.get("severity") or "", [
+            _badge(f"sev-{d.get('severity')}", d.get("severity")), _h(d.get("pair")),
+            _badge(f"cls-{d.get('classification')}", d.get("classification")), _h(d.get("category")),
+            _h(d.get("change")), _h(f"{d.get('resource_type') or ''} / {d.get('resource_id') or ''}".strip(" /")),
+            _h(d.get("path")), _h(d.get("source_value")), _h(d.get("target_value")), basis]))
+    diffs_html = _panel("diffs", "All differences",
+                        ["Severity", "Pair", "Classification", "Category", "Change", "Resource", "Path",
+                         "Source value", "Target value", "Basis"], diff_body, sev_filter=True)
+
+    ready_body = []
+    for r in sorted(ready, key=lambda x: (SEVERITY_RANK.get(x.get("severity"), 9), x.get("pair", ""))):
+        ready_body.append((r.get("severity") or "", [
+            _badge(f"sev-{r.get('severity')}", r.get("severity")), _h(r.get("pair")), _h(r.get("category")),
+            _h(r.get("environment")),
+            _h(f"{r.get('resource_type') or ''} / {r.get('resource_id') or ''}".strip(" /")),
+            _h(r.get("message"))]))
+    ready_html = _panel("ready", "Readiness findings",
+                        ["Severity", "Pair", "Category", "Environment", "Resource", "Message"], ready_body,
+                        sev_filter=True)
+
+    notes = "".join(f"<li>{_h(n)}</li>" for n in info.get("notes", []))
+    unverified = sorted({r.get("message", "") for r in ready if r.get("category") == "unverified"})
+    unverified_html = "".join(f"<li>{_h(u)}</li>" for u in unverified)
+    run_html = (
+        '<section class="panel"><h2>Run information</h2><div class="body"><ul>'
+        f"<li>Source: {_h(info.get('source', ''))}</li>"
+        f"<li>Started: {_h(info.get('started_utc', ''))}</li>"
+        f"<li>Finished: {_h(info.get('finished_utc', ''))}</li>"
+        f"<li>Batch folder: {_h(batch)}</li>"
+        f"{notes}</ul>"
+        + (f"<h3>Not verified in this run</h3><ul>{unverified_html}</ul>" if unverified_html else "")
+        + "</div></section>")
+
+    envs_list = ", ".join(info.get("environments", []))
+    page = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>Environment governance report</title>"
+        f"<style>{DASHBOARD_CSS}</style></head><body>"
+        "<header><h1>Environment governance report</h1>"
+        f"<p>Source: {_h(info.get('source', ''))}</p>"
+        f"<p>Environments: {_h(envs_list)} &middot; Finished {_h(info.get('finished_utc', ''))}</p></header>"
+        "<main>"
+        "<div class=\"note\">Read-only: no CDF or Git changes were made. Findings are for review; nothing is blocked.</div>"
+        '<nav class="tabs">'
+        '<button class="on" data-tab="t-overview">Overview</button>'
+        '<button data-tab="t-issues">Issues</button>'
+        '<button data-tab="t-diffs">Differences</button>'
+        '<button data-tab="t-ready">Readiness</button>'
+        '<button data-tab="t-run">Run information</button>'
+        '<button data-tab="t-help">Help</button></nav>'
+        f'<div class="tabpane on" id="t-overview"><div class="cards">{cards_html}</div>{pairs}{envs}</div>'
+        f'<div class="tabpane" id="t-issues">{issues}</div>'
+        f'<div class="tabpane" id="t-diffs">{diffs_html}</div>'
+        f'<div class="tabpane" id="t-ready">{ready_html}</div>'
+        f'<div class="tabpane" id="t-run">{run_html}</div>'
+        f'<div class="tabpane" id="t-help">{_help_html()}</div>'
+        "</main>"
+        f"<footer>Generated {_h(_utc())} &middot; {_h(batch.name)}</footer>"
+        f"<script>{DASHBOARD_JS}</script></body></html>")
+    path = batch / "summary.html"
+    path.write_text(page, encoding="utf-8")
+    return path
 
 
 def write_step_summary(path: str, batch: Path, rows: list[dict], diffs: list[dict], ready: list[dict],
@@ -396,9 +772,10 @@ def write_consolidated(batch: Path, rows: list[dict], diffs: list[dict], ready: 
         "Read-only: no CDF or Git changes. Nothing is blocked; findings are for review.",
         "Severity: critical = must fix before deploying; warning = review; info = expected or context.",
         "Classification: expected = explained by config or an override; unexpected = other environments "
-        "agree with one side; unclassified = no basis found (a person must decide).",
-        "Not verified in this run: live CDF resources and permissions (only Toolkit files are read). "
-        "See the Readiness sheet for the list.",
+        "agree with one side, or a live CDF project differs from the Toolkit files; unclassified = no basis "
+        "found (a person must decide).",
+        "Not verified in this run: CDF permissions beyond read access, and live CDF resources unless the run used "
+        "--live (see the Readiness sheet for the list).",
     ]:
         ov.append([line])
     ov.column_dimensions["A"].width = 26
@@ -446,6 +823,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ref", help="git branch, tag or commit for all environments (git sources)")
     parser.add_argument("--offline", action="store_true", help="use the cached Git copy; do not fetch")
     parser.add_argument("--no-native", action="store_true", help="skip native Toolkit validation")
+    parser.add_argument("--live", action="store_true",
+                        help="also list live CDF resources, read-only (needs CDF_<ENV>_CLIENT_ID/_SECRET and IDP_TOKEN_URL)")
     parser.add_argument("--fail-on-critical", action="store_true", help="exit 3 if critical findings exist")
     args = parser.parse_args(argv)
 
@@ -469,6 +848,7 @@ def main(argv: list[str] | None = None) -> int:
         all_ready: list[dict] = []
         env_meta: dict = {}
         native_cache: dict = {}  # each environment's Toolkit build runs once per run
+        live_cache: dict = {}    # each environment's live CDF inventory is read once per run
         exit_code = 0
         critical_total = 0
         keys = [e.key for e in cfg.environments]
@@ -478,7 +858,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 rep = tool.run_comparison(cfg, src, tgt, ref=args.ref, offline=args.offline,
                                           native=not args.no_native, command="governance-report",
-                                          native_cache=native_cache)
+                                          native_cache=native_cache, live=args.live, live_cache=live_cache)
                 s = rep["summary"]
                 crit_d = s["by_severity"]["critical"]
                 crit_r = s["readiness_by_severity"]["critical"]
@@ -513,6 +893,7 @@ def main(argv: list[str] | None = None) -> int:
 
         info["finished_utc"] = _utc()
         outputs = write_summaries(batch, rows, info)
+        outputs.append(write_dashboard(batch, rows, all_diffs, all_ready, native_cache, env_meta, info))
         consolidated = write_consolidated(batch, rows, all_diffs, all_ready, native_cache, env_meta, info)
         if consolidated:
             outputs.append(consolidated)

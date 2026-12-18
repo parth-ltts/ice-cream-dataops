@@ -406,6 +406,8 @@ class EnvModel:
     env_refs: set[str] = field(default_factory=set)                    # environment variables the config needs
     project: str | None = None                                         # environment.project from config.<env>.yaml
     environment: dict[str, str] = field(default_factory=dict)          # CONFIG_IDENTITY_KEYS from config.<env>.yaml
+    live: Any = None                                                    # cdf_live.LiveInventory when run with --live
+    space_keys: set[tuple[str, str]] = field(default_factory=set)      # items defined in '*.space.yaml' files
 
 
 def flatten(node: Any, prefix: str = "") -> dict[str, Any]:
@@ -670,6 +672,8 @@ def build_toolkit_model(key: str, files: dict[str, str], cfg: ProjectConfig, lab
                     continue
             file_of[(rtype, ident)] = rel
             k = (rtype, ident)
+            if name.endswith(".space.yaml"):
+                m.space_keys.add(k)
             m.identities.setdefault(rtype, set()).add(ident)
             m.items[k] = resolved
             m.raw[k] = flatten(raw_item)
@@ -887,6 +891,57 @@ def compare_config(src: EnvModel, tgt: EnvModel, cfg: ProjectConfig) -> list[dic
     return out
 
 
+_FILE_QUALIFIER_RE = re.compile(r" \((modules/[^()]*\.ya?ml)\)$")
+
+
+def _git_identities_for_live(m: EnvModel) -> dict[str, set[str]]:
+    """Toolkit-file identities as CDF names them, to match the live inventory.
+
+    A '*.space.yaml' file under data_models is a CDF space (identified by its space name), and two
+    files with the same name are qualified by file in the model; CDF has one name for each.
+    """
+    out: dict[str, set[str]] = {}
+    for (rtype, ident), item in m.items.items():
+        if (rtype, ident) in m.space_keys and isinstance(item.get("space"), str):
+            out.setdefault("spaces", set()).add(item["space"])
+        else:
+            out.setdefault(rtype, set()).add(_FILE_QUALIFIER_RE.sub("", ident))
+    return out
+
+
+def compare_live(m: EnvModel, cfg: ProjectConfig) -> list[dict]:
+    """Toolkit files (Git) against the live CDF project of one environment. Read-only."""
+    live = m.live
+    if live is None:
+        return []
+    from cdf_live import LIVE_ONLY_EXCLUDED, LIVE_TYPES
+
+    def row(rtype: str, ident: str, change: str, sv: Any, tv: Any, cls: str, basis: str) -> dict:
+        return {"source_env": m.key, "target_env": f"{m.key} (live CDF)", "resource_type": rtype,
+                "resource_id": ident, "path": None, "change": change,
+                "source_value": _display(sv, None, False), "target_value": _display(tv, None, False),
+                "classification": cls, "basis": basis, "category": "live", "detail": None,
+                "severity": _severity(cls, "live", tv)}
+
+    out: list[dict] = []
+    # Every type that was listed live, even one the Toolkit files do not define (live-only resources).
+    for rtype in [t for t in LIVE_TYPES if t in live.read
+                  and (cfg.resource_types is None or t in cfg.resource_types)]:
+        git_ids = _git_identities_for_live(m).get(rtype, set())
+        live_ids = live.identities.get(rtype, set())
+        for ident in sorted(git_ids - live_ids):
+            out.append(row(rtype, ident, "defined_in_git_not_in_live", True, MISSING, "unexpected",
+                           f"defined in the Toolkit files for {m.key} but not found in the live CDF project "
+                           "(not deployed, or deleted in CDF)"))
+        if rtype in LIVE_ONLY_EXCLUDED:
+            continue
+        for ident in sorted(live_ids - git_ids):
+            out.append(row(rtype, ident, "live_not_in_git", MISSING, True, "unexpected",
+                           "exists in the live CDF project but not in the Toolkit files "
+                           "(created by hand, or removed from the code)"))
+    return out
+
+
 def compare_pair(models: dict[str, EnvModel], src_key: str, tgt_key: str, cfg: ProjectConfig) -> list[dict]:
     src, tgt = models[src_key], models[tgt_key]
     others = [m for k, m in models.items() if k not in (src_key, tgt_key)]
@@ -977,7 +1032,8 @@ def _exists(model: EnvModel, rtype: str, space: str, ext: str, version: Any) -> 
 
 
 def readiness(models: dict[str, EnvModel], src_key: str, tgt_key: str, diffs: list[dict],
-              cfg: ProjectConfig, validation: dict, src_validation: dict | None = None) -> dict:
+              cfg: ProjectConfig, validation: dict, src_validation: dict | None = None,
+              live_keys: set[str] | None = None) -> dict:
     src, tgt = models[src_key], models[tgt_key]
     findings: list[dict] = []
 
@@ -1020,10 +1076,17 @@ def readiness(models: dict[str, EnvModel], src_key: str, tgt_key: str, diffs: li
         add("info", "environment-variables", tgt_key, None, None,
             "Deployment needs environment variables (names only, values not read): "
             + ", ".join(sorted(tgt.env_refs)))
-    add("info", "unverified", tgt_key, None, None,
-        "Required CDF permissions were not verified: this offline run does not call CDF")
-    add("info", "unverified", tgt_key, None, None,
-        "Live CDF resources were not read: only Toolkit files were compared")
+    if live_keys is None:
+        add("info", "unverified", tgt_key, None, None,
+            "Required CDF permissions were not verified: this offline run does not call CDF")
+        add("info", "unverified", tgt_key, None, None,
+            "Live CDF resources were not read: only Toolkit files were compared")
+    else:
+        add("info", "unverified", tgt_key, None, None,
+            "CDF permissions beyond read access were not verified: live reads only list resources")
+        for key in sorted(live_keys):
+            add("info", "live-read", key, None, None,
+                "Live CDF resources listed (read-only) and compared with the Toolkit files")
     for env_key, result in ((tgt_key, validation), (src_key, src_validation or {})):
         if not result:
             continue
@@ -1250,10 +1313,39 @@ def _summary(models: dict, src_key: str, tgt_key: str, diffs: list[dict], ready:
     }
 
 
+def read_live_envs(models: dict[str, EnvModel], keys: list[str], cfg: ProjectConfig,
+                   cache: dict | None) -> None:
+    """Read each environment's live CDF project (read-only). Failures are recorded, never raised."""
+    from cdf_live import LiveInventory, credentials_for, fetch_inventory, make_client
+
+    for key in keys:
+        m = models[key]
+        if cache is not None and key in cache:
+            m.live = cache[key]
+            continue
+        creds, reason = credentials_for(key)
+        if creds is None:
+            inv = LiveInventory(problems=[f"live CDF not read: {reason}"])
+        elif not m.project:
+            inv = LiveInventory(problems=[f"live CDF not read: environment.project is not set in config.{key}.yaml"])
+        else:
+            try:
+                inv = fetch_inventory(make_client(m.project, creds))
+            except ImportError:
+                inv = LiveInventory(problems=["live CDF not read: cognite-sdk is not installed (pip install cognite-sdk)"])
+            except Exception as exc:  # e.g. token request refused; never echo credentials
+                inv = LiveInventory(problems=[f"live CDF not read ({type(exc).__name__}); "
+                                              "check the service principal and the project name"])
+        m.live = inv
+        if cache is not None:
+            cache[key] = inv
+
+
 def run_comparison(cfg: ProjectConfig, src_key: str, tgt_key: str, *, ref: str | None = None,
                    offline: bool = False, native: bool = True,
                    runner: Callable | None = None, user: str | None = None,
-                   command: str = "run", native_cache: dict | None = None) -> dict:
+                   command: str = "run", native_cache: dict | None = None,
+                   live: bool = False, live_cache: dict | None = None) -> dict:
     if src_key == tgt_key:
         raise ToolError("Source and target environments must differ", 1)
     cfg.env(src_key)
@@ -1276,6 +1368,9 @@ def run_comparison(cfg: ProjectConfig, src_key: str, tgt_key: str, *, ref: str |
         models, notes, reader = load_models(cfg, [src_key, tgt_key], ref, offline)
         event["refs"] = {k: {"label": m.label, "sha": m.sha} for k, m in models.items()}
         diffs = compare_pair(models, src_key, tgt_key, cfg)
+        if live:
+            read_live_envs(models, [src_key, tgt_key], cfg, live_cache)
+            diffs += [d for k in (src_key, tgt_key) for d in compare_live(models[k], cfg)]
         def _validate(env_key: str) -> dict:
             # Each environment is built once per run; pairs reuse the cached result.
             if native_cache is not None and env_key in native_cache:
@@ -1288,7 +1383,15 @@ def run_comparison(cfg: ProjectConfig, src_key: str, tgt_key: str, *, ref: str |
 
         validation = _validate(tgt_key)
         src_validation = _validate(src_key)
-        ready = readiness(models, src_key, tgt_key, diffs, cfg, validation, src_validation)
+        live_ok = None
+        if live:
+            live_ok = {k for k in (src_key, tgt_key) if models[k].live is not None and models[k].live.read}
+        ready = readiness(models, src_key, tgt_key, diffs, cfg, validation, src_validation, live_keys=live_ok)
+        if live:
+            for k in (src_key, tgt_key):
+                for problem in (models[k].live.problems if models[k].live else []):
+                    ready["findings"].append({"severity": "warning", "category": "live-read", "environment": k,
+                                              "resource_type": None, "resource_id": None, "message": problem})
         summary = _summary(models, src_key, tgt_key, diffs, ready)
         report = {
             "run": {"run_id": run_id, "started_utc": started_at, "user": event["user"],
@@ -1435,6 +1538,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--ref", help="git branch, tag or commit to use for all environments (git sources)")
     run.add_argument("--offline", action="store_true", help="use the cached repository copy; no fetch")
     run.add_argument("--no-native", action="store_true", help="skip native Toolkit validation")
+    run.add_argument("--live", action="store_true",
+                     help="also list live CDF resources (read-only; needs CDF_<ENV>_CLIENT_ID/_SECRET and IDP_TOKEN_URL)")
     run.add_argument("--fail-on-critical", action="store_true",
                      help="exit 3 if critical findings exist (for CI); default is to report only")
     return p
@@ -1458,9 +1563,11 @@ def main(argv: list[str] | None = None) -> int:
             pairs = [(args.source, args.target)]
 
         critical_total = 0
+        live_cache: dict = {}  # each environment is listed once, however many pairs use it
         for src, tgt in pairs:
             report = run_comparison(cfg, src, tgt, ref=args.ref, offline=args.offline,
-                                    native=not args.no_native, command="run")
+                                    native=not args.no_native, command="run",
+                                    live=args.live, live_cache=live_cache)
             s = report["summary"]
             crit = s["by_severity"]["critical"] + s["readiness_by_severity"]["critical"]
             critical_total += crit
